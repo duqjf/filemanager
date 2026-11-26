@@ -18,6 +18,7 @@
 #include "ui/drag.h"
 #include "ui/test_input.h"
 #include "ui/window.h"
+#include "ui/window_tab_bar.h"
 
 #include <gtest/gtest.h>
 
@@ -243,6 +244,68 @@ TEST(DropTest, DesktopDropTakesTheDefaultOrThePickedAction)
 
     EXPECT_EQ(dropOn(other.filePath("b2"), ui::MoveAction, &answer), uint32_t(ui::MoveAction));
     EXPECT_TRUE(runUntil(loop, [&] { return exists(target.filePath("b2")) && !exists(other.filePath("b2")); }));
+
+    daemon.terminate();
+    EXPECT_TRUE(daemon.waitForFinished(std::chrono::seconds(3)));
+}
+
+static ui::View* findView(ui::View* view, const std::string& name)
+{
+    if (view->name() == name)
+        return view;
+    for (const auto& child : view->children()) {
+        if (ui::View* found = findView(child.get(), name))
+            return found;
+    }
+    return nullptr;
+}
+
+// Files held over another tab open it after a moment, and let go on a tab
+// they go into its folder; the tab they came from takes nothing.
+TEST(DropTest, FilesHeldOverATabOpenItAndDroppedOnOneGoIntoItsFolder)
+{
+    base::EventLoop& loop = s_app->loop();
+    TemporaryDir first;
+    TemporaryDir second;
+    TemporaryDir source;
+    ASSERT_TRUE(fmtest::writeFile(source.filePath("a")));
+
+    fm::OperationsClient::instance();
+    base::Process daemon;
+    ASSERT_TRUE(daemon.start(FILEMANAGER_DAEMON));
+    auto bus = base::dbus::Connection::open(base::dbus::Connection::Bus::Session, &loop);
+    ASSERT_TRUE(bus);
+    const base::dbus::Proxy manager(bus.get(), "org.cutefish.FileOperations", "/org/cutefish/FileOperations",
+                                    "org.cutefish.FileOperations.Manager1");
+    ASSERT_TRUE(runUntil(loop, [&] { return manager.call("CanUndo").value<bool>().has_value(); }));
+
+    WindowHost host;
+    fm::FolderPage::Start start;
+    start.url = first.path();
+    fm::FolderWindow folderWindow(&host, start, {900, 600}, fm::FolderWindow::Kind::Browser);
+    folderWindow.show();
+    folderWindow.openTab(second.path());
+    folderWindow.setCurrentTab(0);
+    ASSERT_EQ(folderWindow.tabCount(), 2);
+    ui::Window& window = folderWindow.window();
+    window.grab();
+
+    auto* tabBar = static_cast<ui::WindowTabBar*>(findView(window.contentView(), "folderTabBar"));
+    ASSERT_NE(tabBar, nullptr);
+    ASSERT_TRUE(tabBar->isVisible());
+    const ui::RectF tab = tabBar->tabRect(1);
+    const ui::PointF at = tabBar->mapToWindow({tab.x + tab.width / 2, tab.y + tab.height / 2});
+
+    FileOffer offer({url(source.filePath("a"))}, kCopyOrMove);
+    const uint32_t answer = ui::TestInput::dragEnter(window, at, &offer);
+    ui::TestInput::dragMove(window, at);
+    EXPECT_EQ(answer, ui::dropActions(kCopyOrMove, ui::MoveAction));
+    EXPECT_EQ(folderWindow.currentTab(), 0);
+    EXPECT_TRUE(runUntil(loop, [&] { return folderWindow.currentTab() == 1; }, 2000));
+
+    EXPECT_EQ(ui::TestInput::drop(window), uint32_t(ui::MoveAction));
+    EXPECT_TRUE(runUntil(loop, [&] { return exists(second.filePath("a")) && !exists(source.filePath("a")); }));
+    EXPECT_FALSE(exists(first.filePath("a")));
 
     daemon.terminate();
     EXPECT_TRUE(daemon.waitForFinished(std::chrono::seconds(3)));
