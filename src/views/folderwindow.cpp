@@ -14,8 +14,10 @@
 
 #include "base/event_loop.h"
 #include "base/i18n.h"
+#include "base/timer.h"
 #include "ui/about_dialog.h"
 #include "ui/application.h"
+#include "ui/clipboard.h"
 #include "ui/color_provider.h"
 #include "ui/progress_bar.h"
 #include "ui/dialog_window.h"
@@ -372,6 +374,12 @@ public:
         tabBar->setTabWidthRange(140, 0);
         tabBar->setTrackInsets({kSmallSpacing, 4, kNewTabStartGap + kNewTabButtonSize + kNewTabEndMargin, 4});
         tabBar->setPressedFeedback(true);
+        m_springLoadTimer.setSingleShot(true);
+        m_springLoadTimer.setInterval(std::chrono::milliseconds(kSpringLoadDelayMs));
+        m_springLoadTimer.onTimeout = [this] {
+            if (m_springLoadTab >= 0)
+                m_window->setCurrentTab(m_springLoadTab);
+        };
         newTab = addChild<ui::HeaderButton>("add", kNewTabButtonSize);
         newTab->setName("newTab");
         newTab->setPlateAlphas({0.05, 0.10}, {0.05, 0.10});
@@ -398,6 +406,8 @@ public:
             Preferences::instance().setSidebarWidth(width);
         };
     }
+
+    ~FolderWindowRoot() override { *m_alive = false; }
 
     // A disk image's window: the pages and the header, no sidebar.
     const bool standalone;
@@ -461,18 +471,34 @@ protected:
 
     // Takes a tab pulled out of a window of this process over the header or
     // the tabs; while it is there the tab bar shows it where it would drop.
+    // Files held over a tab open it after a moment, and let go there they go
+    // into its folder.
     bool canDrop(const ui::DropOffer& offer) const override
     {
-        return !standalone && sourceOf(offer) != nullptr;
+        return !standalone && (sourceOf(offer) != nullptr || offer.hasMimeType("text/uri-list"));
     }
 
     void dragEnter(const ui::DragEvent& event) override
     {
+        m_fileDrag = !event.offer->hasMimeType(kTabMimeType) && event.offer->hasMimeType("text/uri-list");
+        if (m_fileDrag) {
+            m_dropUrls.clear();
+            m_dropSourceActions = event.offer->sourceActions();
+            event.offer->read("text/uri-list", [this, alive = m_alive](std::string data) {
+                if (!*alive)
+                    return;
+                ui::MimeData mime;
+                mime.setData("text/uri-list", std::move(data));
+                m_dropUrls = mime.urls();
+            });
+        }
         dragUpdate(event);
     }
 
     uint32_t dragUpdate(const ui::DragEvent& event) override
     {
+        if (m_fileDrag)
+            return fileDragUpdate(event.position);
         const double bottom = FolderWindow::kHeaderInset + (tabsShown ? FolderWindow::kTabBarHeight : 0);
         const bool over = event.position.y < bottom;
         const double x = event.position.x - tabBar->geometry().x;
@@ -491,6 +517,7 @@ protected:
 
     void dragLeave() override
     {
+        setSpringLoadTab(-1);
         if (!m_window->m_incoming)
             return;
         tabBar->endIncoming(false);
@@ -499,6 +526,22 @@ protected:
 
     uint32_t drop(const ui::DragEvent& event) override
     {
+        if (m_fileDrag) {
+            const int index = tabAt(event.position);
+            setSpringLoadTab(-1);
+            FolderPage* page = index >= 0 ? m_window->m_tabs[size_t(index)].page : nullptr;
+            // The tab the files came from has them already.
+            if (!page || page->model().dragging())
+                return ui::NoAction;
+            const uint32_t answer = page->model().dropActions(m_dropUrls, -1, m_dropSourceActions);
+            if (answer == ui::NoAction)
+                return ui::NoAction;
+            const uint32_t action = ui::takenDropAction(answer, event.offer->action());
+            if (!page->model().canDropUrls(m_dropUrls, -1, action))
+                return ui::NoAction;
+            page->model().drop(m_dropUrls, -1, action, -1, -1);
+            return action;
+        }
         FolderWindow* source = sourceOf(*event.offer);
         if (!source || !m_window->m_incoming) {
             dragLeave();
@@ -512,6 +555,45 @@ protected:
     }
 
 private:
+    static constexpr int kSpringLoadDelayMs = 600;
+
+    // The tab under a point of this view, or -1; only while the tabs show.
+    int tabAt(ui::PointF position) const
+    {
+        if (!tabsShown || !tabBar->isVisible())
+            return -1;
+        const ui::RectF bar = tabBar->geometry();
+        if (position.y < bar.y || position.y >= bar.y + bar.height)
+            return -1;
+        const int index = tabBar->indexAtPosition({position.x - bar.x, position.y - bar.y});
+        return index < int(m_window->m_tabs.size()) ? index : -1;
+    }
+
+    uint32_t fileDragUpdate(ui::PointF position)
+    {
+        const int index = tabAt(position);
+        setSpringLoadTab(index);
+        if (index < 0)
+            return ui::NoAction;
+        FolderPage* page = m_window->m_tabs[size_t(index)].page;
+        if (page && page->model().dragging())
+            return ui::NoAction;
+        return page ? page->model().dropActions(m_dropUrls, -1, m_dropSourceActions) : ui::NoAction;
+    }
+
+    // Lit, and opened once the files have waited over it; the current tab only lights.
+    void setSpringLoadTab(int index)
+    {
+        if (index == m_springLoadTab)
+            return;
+        m_springLoadTab = index;
+        tabBar->setSpringLoadIndex(index);
+        if (index >= 0 && index != m_window->currentTab())
+            m_springLoadTimer.start();
+        else
+            m_springLoadTimer.stop();
+    }
+
     FolderWindow* sourceOf(const ui::DropOffer& offer) const
     {
         const ui::DragSource* source = offer.localSource();
@@ -521,6 +603,12 @@ private:
     }
 
     FolderWindow* m_window;
+    bool m_fileDrag = false;
+    std::vector<std::string> m_dropUrls;
+    uint32_t m_dropSourceActions = 0;
+    int m_springLoadTab = -1;
+    base::Timer m_springLoadTimer;
+    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
 
 FolderWindow::FolderWindow(FileManagerHost* host, const FolderPage::Start& start, ui::SizeF size, Kind kind)
