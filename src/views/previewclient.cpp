@@ -22,6 +22,17 @@ namespace fm {
 static constexpr const char* kService = "org.cutefish.FilePreview";
 static constexpr const char* kPath = "/org/cutefish/FilePreview";
 
+// The view and everything it sits in are shown: a tab other than the current
+// one hides its page, not the view inside it.
+static bool shown(const ui::View* view)
+{
+    for (; view; view = view->parent()) {
+        if (!view->isVisible())
+            return false;
+    }
+    return true;
+}
+
 PreviewClient::PreviewClient(base::dbus::Connection* bus)
     : m_id(base::Uuid::generate().toString())
 {
@@ -46,7 +57,7 @@ PreviewClient::PreviewClient(base::dbus::Connection* bus)
         }));
         m_matches.push_back(m_service.onSignal("RestoreFocus", [this](const base::dbus::Message& message) {
             std::string source;
-            if (!message.read(source) || source != m_id || !m_view || !m_view->isVisible())
+            if (!message.read(source) || source != m_id || !m_view || !shown(m_view))
                 return;
             m_view->contentView()->setFocus();
             if (m_view->window())
@@ -143,7 +154,7 @@ bool PreviewClient::follows() const
 
 bool PreviewClient::viewIsActive() const
 {
-    return m_view && m_view->isVisible() && m_view->window() && m_view->window()->isActive();
+    return m_view && shown(m_view) && m_view->window() && m_view->window()->isActive();
 }
 
 std::string PreviewClient::snapshot() const
